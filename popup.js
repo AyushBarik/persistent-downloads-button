@@ -21,28 +21,58 @@ function noteFileRead(ok) {
   }
 }
 
+// Kept in sync with the copy in background.js.
 const MIME_BY_EXT = {
   pdf: 'application/pdf',
   zip: 'application/zip',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
+  jfif: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
   svg: 'image/svg+xml',
   mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
   mp4: 'video/mp4',
+  m4v: 'video/mp4',
   mov: 'video/quicktime',
+  webm: 'video/webm',
+  mkv: 'video/x-matroska',
+  avi: 'video/x-msvideo',
   txt: 'text/plain',
+  md: 'text/markdown',
   csv: 'text/csv',
   json: 'application/json',
+  xml: 'application/xml',
   html: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  rtf: 'application/rtf',
+  epub: 'application/epub+zip',
+  gz: 'application/gzip',
+  '7z': 'application/x-7z-compressed',
+  rar: 'application/vnd.rar',
+  tar: 'application/x-tar',
   doc: 'application/msword',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   ppt: 'application/vnd.ms-powerpoint',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
 };
 
 init();
@@ -253,11 +283,11 @@ function setupDrag(row, item, name) {
     ev.dataTransfer.effectAllowed = 'copy';
     ev.dataTransfer.setData('DownloadURL', `${mime}:${safeName}:${url}`);
 
-    // Marker so the in-page catcher knows to intercept this drop; the file
-    // itself is identified by telling the worker what we're dragging.
+    // Marker so the in-page catcher knows to intercept this drop. The drag
+    // token is not cleared on dragend: the drop can arrive after it.
     ev.dataTransfer.setData('application/x-fdb-download-id', '1');
-    chrome.runtime
-      .sendMessage({ type: 'fdbDragStart', downloadId: item.id })
+    chrome.storage.session
+      .set({ fdbPendingDrag: { downloadId: item.id, at: Date.now() } })
       .catch(() => {});
   });
 
@@ -267,7 +297,7 @@ function setupDrag(row, item, name) {
 // Reads and injects happen in the background worker, which already does
 // exactly this for drag-and-drop; going through it keeps one delivery path.
 const UPLOAD_ERRORS = {
-  'too large': 'File too large (100 MB max)',
+  'too large': 'File too large (200 MB max)',
   'could not read file from disk': 'Could not read file from disk',
 };
 
