@@ -3,13 +3,9 @@
 
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
-// Recent downloads are read and base64'd ahead of time so delivery is
-// instant. Bounded so a folder of large files can't balloon worker memory.
-const MAX_ITEMS = 50;
-const PREFETCH_FILE_LIMIT = 20 * 1024 * 1024;
-const PREFETCH_TOTAL_BUDGET = 200 * 1024 * 1024;
-const encodedCache = new Map(); // downloadId -> {name, mime, base64, bytes}
-let cachedBytes = 0;
+// Bytes per streamed message. A multiple of 3, so every chunk base64-encodes
+// with no padding and they can be decoded one at a time.
+const STREAM_CHUNK_BYTES = 3 * 1024 * 1024;
 
 const MIME_BY_EXT = {
   pdf: 'application/pdf',
@@ -62,6 +58,13 @@ const MIME_BY_EXT = {
   odt: 'application/vnd.oasis.opendocument.text',
   ods: 'application/vnd.oasis.opendocument.spreadsheet',
   odp: 'application/vnd.oasis.opendocument.presentation',
+  heif: 'image/heif',
+  opus: 'audio/ogg',
+  '3gp': 'video/3gpp',
+  tgz: 'application/gzip',
+  docm: 'application/vnd.ms-word.document.macroenabled.12',
+  xlsm: 'application/vnd.ms-excel.sheet.macroenabled.12',
+  pptm: 'application/vnd.ms-powerpoint.presentation.macroenabled.12',
 };
 
 // Preferred filename extension when we have to invent one after sniffing.
@@ -109,7 +112,9 @@ function sniffMime(bytes) {
   if (ascii(0, 'GIF8')) return 'image/gif';
   if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp';
   if (ascii(0, 'RIFF') && ascii(8, 'WAVE')) return 'audio/wav';
-  if (ascii(0, 'BM')) return 'image/bmp';
+  // "BM" alone also opens plenty of text; a real header's reserved bytes are 0.
+  if (ascii(0, 'BM') && !bytes[6] && !bytes[7] && !bytes[8] && !bytes[9])
+    return 'image/bmp';
   if (ascii(0, 'II*\0') || ascii(0, 'MM\0*')) return 'image/tiff';
   if (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0)
     return 'image/x-icon';
@@ -118,7 +123,11 @@ function sniffMime(bytes) {
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) return 'application/gzip';
   if (ascii(0, '7z\xbc\xaf')) return 'application/x-7z-compressed';
   if (ascii(0, 'Rar!')) return 'application/vnd.rar';
-  if (ascii(0, 'ID3') || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0))
+  // FF FE is a UTF-16 byte-order mark, not an MPEG frame.
+  if (
+    ascii(0, 'ID3') ||
+    (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && bytes[1] !== 0xfe)
+  )
     return 'audio/mpeg';
   if (ascii(0, 'OggS')) return 'audio/ogg';
   if (ascii(0, 'fLaC')) return 'audio/flac';
@@ -144,20 +153,38 @@ function sniffMime(bytes) {
 // token would let an abandoned drag deliver its file into a later drop.
 const DRAG_TTL_MS = 30_000;
 
+// What the user is told when a delivery fails, in the popup or on the page.
+const USER_MESSAGES = {
+  'too large': 'File too large (200 MB max)',
+  'could not read file from disk': 'Could not read file from disk',
+  'download not found': 'That download is no longer in history',
+  'cannot access page': "Can't upload on this page",
+  'not accepted': "This page didn't accept the file",
+};
+
+const withMessage = (outcome) =>
+  outcome.ok ? outcome : { ...outcome, message: USER_MESSAGES[outcome.error] };
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
 
+  // Only the extension's own pages may arm a tab or name a file to upload;
+  // the injected catcher shares this channel and gets fdbDrop alone.
+  const fromExtensionPage = sender.origin === self.location.origin;
+
   if (msg.type === 'fdbArmTab') {
+    if (!fromExtensionPage) return;
     armTab(msg.tabId);
-    warmCache().catch(() => {});
+    eraseDragLeftovers().catch(() => {});
     return;
   }
 
   // Popup's upload button. The id comes from the extension's own popup, not
   // from a page, so it needs no drag to authorize it.
   if (msg.type === 'fdbUpload') {
+    if (!fromExtensionPage) return;
     deliverFile(msg.downloadId, msg.tabId)
-      .then(sendResponse)
+      .then((outcome) => sendResponse(withMessage(outcome)))
       .catch((e) => {
         console.error('upload failed:', e);
         sendResponse({ ok: false, error: String(e) });
@@ -182,7 +209,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // The drop consumes the drag whether or not delivery worked; a token
       // left behind would ride along on the next unrelated drop.
       await chrome.storage.session.remove('fdbPendingDrag');
-      return outcome;
+      return withMessage(outcome);
     })()
       .then(sendResponse)
       .catch((e) => {
@@ -263,30 +290,64 @@ function installDropCatcher() {
     e.dataTransfer &&
     Array.from(e.dataTransfer.types || []).includes(TYPE);
 
-  window.addEventListener(
-    'dragover',
-    (e) => {
-      if (!isOurs(e)) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-    },
-    true
-  );
+  // Updating or reloading the extension leaves this listener registered on
+  // every page that was already open, in a world whose extension context is
+  // gone. Chrome still runs it, and it still runs first — ahead of the
+  // replacement injected into the new world — so a dead copy would swallow the
+  // drop and then die on sendMessage, losing the file silently. Go inert
+  // instead and let the live copy take the event.
+  const alive = () => {
+    try {
+      return !!(chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  };
+
+  // Chrome decides whether a drop may happen from whatever dropEffect survives
+  // to the end of dispatch. Sites that reject drags carrying no Files entry —
+  // ours carries only the marker — assign 'none' from their own handler, which
+  // lands after the capture pass and cancels the drop with no event to show for
+  // it. So claim the drag twice: first, so a page that stops propagation still
+  // sees it accepted, and last, where nothing can overrule it.
+  const accept = (e) => {
+    if (!isOurs(e) || !alive()) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+  window.addEventListener('dragover', accept, true);
+  window.addEventListener('dragover', accept, false);
 
   window.addEventListener(
     'drop',
     (e) => {
-      if (!isOurs(e)) return;
+      if (!isOurs(e) || !alive()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      chrome.runtime.sendMessage({
-        type: 'fdbDrop',
-        x: e.clientX,
-        y: e.clientY,
-      });
+      chrome.runtime
+        .sendMessage({ type: 'fdbDrop', x: e.clientX, y: e.clientY })
+        .then((outcome) => {
+          if (outcome && !outcome.ok && outcome.message) toast(outcome.message);
+        })
+        .catch(() => {});
     },
     true
   );
+
+  // A failed drag has no popup left to report into, so say it on the page.
+  const toast = (text) => {
+    const host = document.createElement('div');
+    host.setAttribute('data-fdb-toast', text);
+    host.style.cssText =
+      'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
+    const box = document.createElement('div');
+    box.textContent = text;
+    box.style.cssText =
+      'font:13px/1.4 system-ui,sans-serif;color:#fff;background:#202124;padding:10px 14px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:80vw';
+    host.attachShadow({ mode: 'closed' }).appendChild(box);
+    document.documentElement.appendChild(host);
+    setTimeout(() => host.remove(), 4000);
+  };
 }
 
 // x/y default to null (not undefined) because executeScript args must be
@@ -297,103 +358,177 @@ async function deliverFile(downloadId, tabId, x = null, y = null, frameId = null
   const [item] = await chrome.downloads.search({ id: downloadId });
   if (!item || !item.filename) return { ok: false, error: 'download not found' };
 
-  // Cached bytes are only good while the file is still there — otherwise
-  // deleting a file and uploading it would deliver the copy in memory.
-  let encoded = encodedCache.get(downloadId);
-  if (encoded && !(await stillOnDisk(item.filename))) {
-    forgetCached(downloadId);
-    encoded = null;
-  }
-  if (!encoded) {
-    encoded = await encodeDownload(item);
-    if (encoded.error) return { ok: false, error: encoded.error };
-  }
-  const { name, mime, base64 } = encoded;
+  const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
+  if (size > MAX_UPLOAD_BYTES) return { ok: false, error: 'too large' };
 
-  const target = frameId != null ? frameId : await pickFrame(tabId);
-  const results = await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [target] },
-    world: 'MAIN',
-    func: pageReceiveFile,
-    args: [base64, name, mime, x, y],
-  });
-  return (results && results[0] && results[0].result) || { ok: false };
-}
+  const file = await readDownload(item);
+  if (file.error) return { ok: false, error: file.error };
 
-// Cheap existence check: one byte, so validating the cache costs nothing
-// near a full read. A missing file makes fetch reject.
-async function stillOnDisk(filename) {
+  const frame = frameId != null ? frameId : await pickFrame(tabId);
+  const receive = async (key, base64) => {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frame] },
+      world: 'MAIN',
+      func: pageReceiveFile,
+      args: [key, base64, file.name, file.mime, x, y],
+    });
+    return (results && results[0] && results[0].result) || { ok: false };
+  };
+
   try {
-    await fetch(toFileUrl(filename), { headers: { Range: 'bytes=0-0' } });
-    return true;
-  } catch {
-    return false;
+    // Streaming is several times faster than passing the file as one script
+    // argument, but it has more parts to go wrong; the single argument is
+    // slower and always works, so it stands behind the stream.
+    let outcome = null;
+    try {
+      const key = crypto.randomUUID();
+      await streamToFrame(file, tabId, frame, key);
+      outcome = await receive(key, null);
+    } catch (e) {
+      console.warn('stream failed, sending whole file:', e);
+    }
+    if (!outcome || outcome.error === 'handover failed') {
+      outcome = await receive(null, toBase64(file.bytes));
+    }
+    return outcome;
+  } catch (e) {
+    console.error('injection failed:', e);
+    return { ok: false, error: 'cannot access page' };
   }
 }
 
-// Read a download and get it upload-ready: identify the type and base64 it.
-// Returns {error} instead of throwing so callers can report a reason.
-async function encodeDownload(item, retry = true) {
+// Sends the file into the frame's isolated world in pieces and resolves once
+// it has been reassembled there, waiting for pageReceiveFile to collect it.
+async function streamToFrame(file, tabId, frameId, key) {
+  await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func: installStreamReceiver,
+    args: [key],
+  });
+  const port = chrome.tabs.connect(tabId, { name: key, frameId });
+  try {
+    const ready = new Promise((resolve, reject) => {
+      port.onMessage.addListener((m) =>
+        m && m.ready ? resolve() : reject(new Error((m && m.error) || 'receiver failed'))
+      );
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        reject(new Error('receiver disconnected'));
+      });
+      setTimeout(() => reject(new Error('receiver timed out')), 30_000);
+    });
+    ready.catch(() => {});
+    for (let i = 0; i < file.bytes.length; i += STREAM_CHUNK_BYTES) {
+      port.postMessage({
+        chunk: toBase64(file.bytes.subarray(i, i + STREAM_CHUNK_BYTES)),
+      });
+    }
+    port.postMessage({ done: true, name: file.name, mime: file.mime });
+    await ready;
+  } finally {
+    port.disconnect();
+  }
+}
+
+// Injected into the frame (isolated world). Collects the streamed chunks into
+// a File, then gives it to pageReceiveFile when that asks for it by key.
+function installStreamReceiver(key) {
+  const decode = (base64) => {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  const onConnect = (port) => {
+    if (port.name !== key) return;
+    chrome.runtime.onConnect.removeListener(onConnect);
+    const parts = [];
+    port.onMessage.addListener((m) => {
+      try {
+        if (m.chunk) {
+          parts.push(decode(m.chunk));
+          return;
+        }
+        if (!m.done) return;
+        const file = new File(parts, m.name, { type: m.mime });
+        const onWant = (e) => {
+          if (e.source !== window || !e.data || e.data.fdbWant !== key) return;
+          window.removeEventListener('message', onWant);
+          window.postMessage({ fdbFile: key, file }, '*');
+        };
+        window.addEventListener('message', onWant);
+        setTimeout(() => window.removeEventListener('message', onWant), 60_000);
+        port.postMessage({ ready: true });
+      } catch (e) {
+        port.postMessage({ error: String(e) });
+      }
+    });
+  };
+  chrome.runtime.onConnect.addListener(onConnect);
+  setTimeout(() => chrome.runtime.onConnect.removeListener(onConnect), 60_000);
+}
+
+// Read a download and identify its type. Returns {error} instead of throwing
+// so callers can report a reason.
+async function readDownload(item) {
   let name = item.filename.split(/[\\/]/).pop();
-  const ext = name.split('.').pop().toLowerCase();
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 
   let blob;
   try {
-    blob = await fetchFileBlob(item.filename, retry);
+    blob = await fetchFileBlob(item.filename);
   } catch {
     return { error: 'could not read file from disk' };
   }
   if (blob.size > MAX_UPLOAD_BYTES) return { error: 'too large' };
   const bytes = new Uint8Array(await blob.arrayBuffer());
 
-  // Trust a known extension first; otherwise identify the file by content so
-  // it isn't delivered as octet-stream (which upload sites reject). If the
-  // name had no usable extension, give it the sniffed type's extension too —
-  // many sites validate the filename as well as the MIME type.
-  const extMime = MIME_BY_EXT[ext];
-  const sniffed = extMime ? null : sniffMime(bytes);
-  const mime = extMime || sniffed || 'application/octet-stream';
+  // Trust a known extension first. An unknown one is left alone — guessing
+  // from content there renames .xlsm to .xlsm.zip. Only a name with no
+  // extension at all is identified by content and given the matching
+  // extension, since upload sites reject untyped files and many check the
+  // name too. Failing all that, an empty type is what the browser itself
+  // gives an unrecognized file.
+  const sniffed = ext ? null : sniffMime(bytes);
+  const mime =
+    MIME_BY_EXT[ext] || sniffed || (looksLikeText(bytes) ? 'text/plain' : '');
   if (sniffed && EXT_BY_MIME[sniffed]) name += '.' + EXT_BY_MIME[sniffed];
 
-  return { name, mime, base64: bytesToBase64(bytes), bytes: blob.size };
+  return { name, mime, bytes };
 }
 
-// Warm the cache when the popup opens so a drop or an upload doesn't wait on
-// a disk read. It lives in the worker, not the popup, because the popup is
-// destroyed the moment a drag leaves it — a cache there would never survive
-// to serve the drop it was meant to speed up.
-async function warmCache() {
-  const items = await chrome.downloads.search({
-    orderBy: ['-startTime'],
-    limit: MAX_ITEMS,
-  });
-  for (const item of items) {
-    if (item.state !== 'complete' || item.exists === false || !item.filename) continue;
-    if (encodedCache.has(item.id)) continue;
-    const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
-    if (size > PREFETCH_FILE_LIMIT) continue;
-    if (cachedBytes + size > PREFETCH_TOTAL_BUDGET) break;
-    // Prefetching is opportunistic, so it neither retries nor pushes on after
-    // a failure: with file access off every read fails, and retrying each of
-    // them logs hundreds of blocked-load errors. Delivery reads on demand and
-    // retries there, where a briefly locked file is worth waiting for.
-    const encoded = await encodeDownload(item, false);
-    if (encoded.error) break;
-    encodedCache.set(item.id, encoded);
-    cachedBytes += encoded.bytes;
+// Source code, logs and config files come in endless extensions; anything that
+// decodes as UTF-8 with no NUL bytes is close enough to call text.
+function looksLikeText(bytes) {
+  const head = bytes.subarray(0, 8192);
+  if (!head.length || head.includes(0)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(head, { stream: true });
+    return true;
+  } catch {
+    return false;
   }
 }
 
-function forgetCached(downloadId) {
-  const entry = encodedCache.get(downloadId);
-  if (!entry) return;
-  cachedBytes -= entry.bytes;
-  encodedCache.delete(downloadId);
+// Dragging a row carries a DownloadURL so the file can be dropped on the
+// desktop. When the drop lands on a web page instead, the browser abandons
+// that copy and files it in history as a cancelled, zero-byte download of a
+// file:// URL. Nothing else produces those, so clear them out.
+async function eraseDragLeftovers() {
+  const items = await chrome.downloads.search({
+    state: 'interrupted',
+    urlRegex: '^file://',
+  });
+  for (const item of items) {
+    if (item.error === 'USER_CANCELED') chrome.downloads.erase({ id: item.id });
+  }
 }
 
-// A file that changed or was erased must not be served from the cache.
-chrome.downloads.onChanged.addListener((delta) => forgetCached(delta.id));
-chrome.downloads.onErased.addListener((id) => forgetCached(id));
+chrome.downloads.onChanged.addListener((delta) => {
+  if (delta.state || delta.error) eraseDragLeftovers().catch(() => {});
+});
 
 // Which frame should take the file when no drop named one? The top frame if
 // it has an input, otherwise the largest subframe that does — some sites put
@@ -425,8 +560,8 @@ async function pickFrame(tabId) {
 // A freshly completed download can briefly be locked (e.g. antivirus
 // scanning it) before it's actually readable, so retry a few times with
 // backoff before giving up.
-async function fetchFileBlob(filename, retry = true) {
-  const RETRY_DELAYS_MS = retry ? [150, 400, 800] : [];
+async function fetchFileBlob(filename) {
+  const RETRY_DELAYS_MS = [150, 400, 800];
   for (let attempt = 0; ; attempt++) {
     try {
       const r = await fetch(toFileUrl(filename));
@@ -438,7 +573,11 @@ async function fetchFileBlob(filename, retry = true) {
   }
 }
 
-// Base64-encode in chunks (FileReader is unavailable in workers).
+function toBase64(bytes) {
+  return bytes.toBase64 ? bytes.toBase64() : bytesToBase64(bytes);
+}
+
+// For browsers without Uint8Array.prototype.toBase64.
 function bytesToBase64(bytes) {
   const parts = [];
   const CHUNK = 0x8000;
@@ -451,21 +590,61 @@ function bytesToBase64(bytes) {
 function toFileUrl(path) {
   const normalized = path.replace(/\\/g, '/');
   const prefix = normalized.startsWith('/') ? 'file://' : 'file:///';
-  return prefix + normalized.split('/').map(encodeURIComponent).join('/');
+  return (
+    prefix +
+    normalized
+      .split('/')
+      .map((part, i) => (i === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part)))
+      .join('/')
+  );
 }
 
-// Injected into the target page (MAIN world). Rebuilds the File and hands it
-// to a file input if one exists, otherwise dispatches a drop event at the
-// drop position.
-async function pageReceiveFile(base64, name, mime, dropX, dropY) {
+// Injected into the target page (MAIN world). Takes the File — collected from
+// the stream receiver by key, or rebuilt from base64 when there was no stream —
+// and hands it to a file input if one exists, otherwise dispatches a drop
+// event at the drop position.
+async function pageReceiveFile(key, base64, name, mime, dropX, dropY) {
   try {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const file = new File([bytes], name, { type: mime });
+    let file;
+    if (key) {
+      file = await new Promise((resolve) => {
+        const onFile = (e) => {
+          if (e.source !== window || !e.data || e.data.fdbFile !== key) return;
+          window.removeEventListener('message', onFile);
+          resolve(e.data.file);
+        };
+        window.addEventListener('message', onFile);
+        window.postMessage({ fdbWant: key }, '*');
+        setTimeout(() => resolve(null), 3000);
+      });
+      if (!(file instanceof File)) return { ok: false, error: 'handover failed' };
+    } else {
+      let bytes;
+      if (Uint8Array.fromBase64) {
+        bytes = Uint8Array.fromBase64(base64);
+      } else {
+        const binary = atob(base64);
+        bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      }
+      file = new File([bytes], name, { type: mime });
+    }
 
     const dt = new DataTransfer();
     dt.items.add(file);
+
+    // Whether the page ever looked at the dropped file. Pages that block every
+    // drop cancel the event too, so `defaultPrevented` alone proves nothing.
+    let fileRead = false;
+    for (const key of ['files', 'items']) {
+      const value = dt[key];
+      Object.defineProperty(dt, key, {
+        get() {
+          fileRead = true;
+          return value;
+        },
+      });
+    }
 
     // A file input is the only delivery the page can't lie about: the drop
     // event reports `defaultPrevented` even on sites that block default
@@ -509,14 +688,32 @@ async function pageReceiveFile(base64, name, mime, dropX, dropY) {
     // sends it a second time and trips the site's duplicate-upload guard.
     const deliverTo = (input) => {
       input.files = dt.files;
+      fileRead = false;
       if (input.files.length === 0) return false;
       input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       return true;
     };
 
+    // A drop names a place on the page, and a page can have several inputs:
+    // take the one the drop landed on or nearest around, walking outwards.
+    const pick = (inputs) => {
+      if (dropX != null && dropY != null) {
+        for (
+          let node = document.elementFromPoint(dropX, dropY);
+          node && node !== document;
+          node = node.parentNode || node.host
+        ) {
+          if (node.control && inputs.includes(node.control)) return node.control;
+          const inside = inputs.filter((el) => node.contains && node.contains(el));
+          if (inside.length) return inside.find((el) => el.offsetParent) || inside[0];
+        }
+      }
+      return inputs.find((el) => el.offsetParent) || inputs[0];
+    };
+
     let inputs = findInputs();
-    let input = inputs.find((el) => el.offsetParent) || inputs[0];
+    let input = pick(inputs);
     if (input && deliverTo(input)) return { ok: true, method: 'input' };
 
     // Gemini builds its input only when the attach menu opens, so with the
@@ -525,18 +722,20 @@ async function pageReceiveFile(base64, name, mime, dropX, dropY) {
     if (!input) {
       const opener = Array.from(
         document.querySelectorAll('button,[role="button"]')
-      ).find((b) =>
-        /attach|upload|add file|add photo|insert file/i.test(
-          (b.getAttribute('aria-label') || '') + ' ' + (b.title || '')
-        )
-      );
+      ).find((b) => {
+        const label = (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
+        return (
+          /attach|upload|add file|add photo|insert file/i.test(label) &&
+          !/remove|delete|cancel|clear|discard|download/i.test(label)
+        );
+      });
       if (opener) {
         opener.click();
         // The menu renders a frame or two later; poll rather than guess.
         for (let i = 0; i < 20 && !input; i++) {
           await new Promise((r) => setTimeout(r, 50));
           inputs = findInputs();
-          input = inputs.find((el) => el.offsetParent) || inputs[0];
+          input = pick(inputs);
         }
         if (input && deliverTo(input)) return { ok: true, method: 'input-menu' };
       }
@@ -562,9 +761,12 @@ async function pageReceiveFile(base64, name, mime, dropX, dropY) {
       dataTransfer: dt,
     });
     target.dispatchEvent(drop);
-    if (drop.defaultPrevented) return { ok: true, method: 'drop' };
+    if (drop.defaultPrevented) {
+      if (!fileRead) await new Promise((r) => setTimeout(r, 150));
+      if (fileRead) return { ok: true, method: 'drop' };
+    }
 
-    return { ok: false, error: 'no file input found and drop not handled' };
+    return { ok: false, error: 'not accepted' };
   } catch (e) {
     return { ok: false, error: String(e && e.message ? e.message : e) };
   }

@@ -3,6 +3,8 @@ const MAX_ITEMS = 50;
 let hasFileSchemeAccess = false;
 let renderTimer = null;
 let probeTimer = null;
+let progressTimer = null;
+let uploadInFlight = false;
 
 // File icons by download id; they never change, so fetch each one once.
 const iconCache = new Map();
@@ -73,7 +75,32 @@ const MIME_BY_EXT = {
   odt: 'application/vnd.oasis.opendocument.text',
   ods: 'application/vnd.oasis.opendocument.spreadsheet',
   odp: 'application/vnd.oasis.opendocument.presentation',
+  heif: 'image/heif',
+  opus: 'audio/ogg',
+  '3gp': 'video/3gpp',
+  tgz: 'application/gzip',
+  docm: 'application/vnd.ms-word.document.macroenabled.12',
+  xlsm: 'application/vnd.ms-excel.sheet.macroenabled.12',
+  pptm: 'application/vnd.ms-powerpoint.presentation.macroenabled.12',
 };
+
+// Dark unless the user chose light. localStorage, because it reads
+// synchronously and the popup never paints in the wrong theme.
+function applyTheme(theme) {
+  const dark = theme !== 'light';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const toggle = document.getElementById('theme-toggle');
+  toggle.setAttribute('aria-checked', String(dark));
+  document.getElementById('theme-label').textContent = dark ? 'Dark mode' : 'Light mode';
+  toggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+}
+
+applyTheme(localStorage.getItem('theme'));
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('theme', next);
+  applyTheme(next);
+});
 
 init();
 
@@ -105,9 +132,7 @@ async function init() {
     const btn = ev.currentTarget;
     btn.classList.add('spinning');
     setTimeout(() => btn.classList.remove('spinning'), 700);
-    // Remove history entries whose file no longer exists on disk, then
-    // re-render. Does not delete any files.
-    chrome.downloads.erase({ exists: false }, () => render());
+    refresh();
   });
 
   await render();
@@ -132,12 +157,9 @@ async function probeFileAccess() {
     .slice(0, 3);
   if (!candidates.length) return; // nothing on disk to prove it either way
   for (const c of candidates) {
-    try {
-      await fetch(toFileUrl(c.filename));
+    if (await canRead(c.filename, false)) {
       noteFileRead(true);
       return;
-    } catch {
-      // try the next candidate
     }
   }
   noteFileRead(false);
@@ -154,24 +176,89 @@ function armActiveTab() {
   });
 }
 
+// Remove history entries whose file no longer exists on disk. Does not delete
+// any files. Chrome's own `exists` flag can lag indefinitely, so the disk is
+// asked directly — but failed reads only count when some read succeeded, since
+// with file access off every one of them fails.
+async function refresh() {
+  const items = await chrome.downloads.search({
+    orderBy: ['-startTime'],
+    limit: MAX_ITEMS,
+  });
+  const done = items.filter((i) => i.state === 'complete' && i.filename);
+  const readable = await Promise.all(done.map((i) => canRead(i.filename)));
+  if (readable.some(Boolean)) {
+    await Promise.all(
+      done
+        .filter((_, n) => !readable[n])
+        .map((i) => chrome.downloads.erase({ id: i.id }))
+    );
+  }
+  await chrome.downloads.erase({ exists: false });
+  render();
+}
+
+async function canRead(filename, retry = true) {
+  try {
+    const r = await fetch(toFileUrl(filename), { headers: { Range: 'bytes=0-0' } });
+    if (r.body) r.body.cancel().catch(() => {});
+    return true;
+  } catch {
+    if (!retry) return false;
+    // A file being scanned or briefly locked reads fine a moment later.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return canRead(filename, false);
+  }
+}
+
 function scheduleRender() {
   clearTimeout(renderTimer);
   renderTimer = setTimeout(render, 150);
 }
 
+// Rows are kept and updated in place: rebuilding the list on every change
+// would drop the hover, a drag in flight, or an upload status mid-message.
+const rows = new Map(); // download id -> {row, sig}
+
 async function render() {
-  const items = await chrome.downloads.search({
-    orderBy: ['-startTime'],
-    limit: MAX_ITEMS,
-  });
+  // A cancelled download left no file behind, so there is nothing to open,
+  // reveal or drag. Fetch extra so hiding them doesn't shorten the list.
+  const items = (
+    await chrome.downloads.search({ orderBy: ['-startTime'], limit: MAX_ITEMS * 2 })
+  )
+    .filter((item) => item.error !== 'USER_CANCELED')
+    .slice(0, MAX_ITEMS);
 
   const list = document.getElementById('list');
-  const empty = document.getElementById('empty');
-  list.textContent = '';
-  empty.hidden = items.length > 0;
-
+  const next = [];
   for (const item of items) {
-    list.appendChild(buildRow(item));
+    const sig = [item.state, item.exists, item.filename, item.paused, item.error].join('|');
+    let entry = rows.get(item.id);
+    if (entry && entry.row.dataset.busy) {
+      // Showing an upload status; it re-renders itself when that clears.
+    } else if (!entry || entry.sig !== sig) {
+      entry = { row: buildRow(item), sig };
+      rows.set(item.id, entry);
+    } else {
+      entry.row.querySelector('.sub').textContent = subtitle(item);
+    }
+    next.push(entry.row);
+  }
+  for (const id of rows.keys()) {
+    if (!items.some((item) => item.id === id)) rows.delete(id);
+  }
+  if (
+    next.length !== list.children.length ||
+    next.some((row, i) => list.children[i] !== row)
+  ) {
+    list.replaceChildren(...next);
+  }
+  document.getElementById('empty').hidden = items.length > 0;
+
+  // Chrome fires no event for bytes arriving, so progress has to be polled.
+  clearTimeout(progressTimer);
+  if (items.some((item) => item.state === 'in_progress' && !item.paused)) {
+    progressTimer = setTimeout(render, 500);
   }
 }
 
@@ -220,7 +307,7 @@ function buildRow(item) {
       '<svg viewBox="0 0 24 24"><path d="M12 3l5 5h-3v6h-4V8H7l5-5zM5 19h14v2H5v-2z"/></svg>';
     uploadBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      uploadToPage(item, sub);
+      uploadToPage(item, row);
     });
     row.appendChild(uploadBtn);
   }
@@ -296,41 +383,41 @@ function setupDrag(row, item, name) {
 
 // Reads and injects happen in the background worker, which already does
 // exactly this for drag-and-drop; going through it keeps one delivery path.
-const UPLOAD_ERRORS = {
-  'too large': 'File too large (200 MB max)',
-  'could not read file from disk': 'Could not read file from disk',
-};
+async function uploadToPage(item, row) {
+  if (uploadInFlight) return;
+  uploadInFlight = true;
+  const statusEl = row.querySelector('.sub');
+  row.dataset.busy = '1';
+  statusEl.textContent = 'Uploading\u2026';
 
-async function uploadToPage(item, statusEl) {
-  const restore = statusEl.textContent;
-  const fail = (msg) => {
-    statusEl.textContent = msg;
-    setTimeout(() => (statusEl.textContent = restore), 4000);
-  };
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const outcome = tab
+      ? await chrome.runtime
+          .sendMessage({ type: 'fdbUpload', downloadId: item.id, tabId: tab.id })
+          .catch(() => null)
+      : { ok: false, message: 'No active tab' };
 
-  statusEl.textContent = 'Uploading…';
-
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) {
-    fail('No active tab');
-    return;
+    if (outcome && outcome.ok) {
+      statusEl.textContent = `Sent to page \u2713 (${outcome.method})`;
+      setTimeout(() => window.close(), 250);
+      return;
+    }
+    // One unreadable file may just be a deleted one; a real read decides
+    // whether file access itself is off.
+    if (outcome && outcome.error === 'could not read file from disk') probeFileAccess();
+    statusEl.textContent =
+      (outcome && outcome.message) ||
+      (outcome && outcome.error
+        ? `Error: ${outcome.error.slice(0, 60)}`
+        : "Can't upload on this page");
+    setTimeout(() => {
+      delete row.dataset.busy;
+      render();
+    }, 4000);
+  } finally {
+    uploadInFlight = false;
   }
-
-  const outcome = await chrome.runtime
-    .sendMessage({ type: 'fdbUpload', downloadId: item.id, tabId: tab.id })
-    .catch(() => null);
-
-  if (outcome && outcome.ok) {
-    statusEl.textContent = `Sent to page ✓ (${outcome.method})`;
-    setTimeout(() => window.close(), 250);
-    return;
-  }
-  const error = outcome && outcome.error;
-  if (error === 'could not read file from disk') noteFileRead(false);
-  fail(
-    (error && UPLOAD_ERRORS[error]) ||
-      (error ? `Error: ${error.slice(0, 60)}` : "Can't upload on this page")
-  );
 }
 
 function displayName(item) {
@@ -401,5 +488,11 @@ function toFileUrl(path) {
   // Normalize Windows backslashes to forward slashes.
   const normalized = path.replace(/\\/g, '/');
   const prefix = normalized.startsWith('/') ? 'file://' : 'file:///';
-  return prefix + normalized.split('/').map(encodeURIComponent).join('/');
+  return (
+    prefix +
+    normalized
+      .split('/')
+      .map((part, i) => (i === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part)))
+      .join('/')
+  );
 }

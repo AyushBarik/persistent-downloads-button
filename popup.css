@@ -1,21 +1,19 @@
 :root {
+  --bg: #292a2d;
+  --fg: #e8eaed;
+  --fg-muted: #9aa0a6;
+  --hover: #3c4043;
+  --border: #3c4043;
+  --accent: #8ab4f8;
+}
+
+:root[data-theme="light"] {
   --bg: #ffffff;
   --fg: #202124;
   --fg-muted: #5f6368;
   --hover: #f1f3f4;
   --border: #e0e0e0;
   --accent: #1a73e8;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #292a2d;
-    --fg: #e8eaed;
-    --fg-muted: #9aa0a6;
-    --hover: #3c4043;
-    --border: #3c4043;
-    --accent: #8ab4f8;
-  }
 }
 
 * {
@@ -41,6 +39,64 @@ body {
   padding: 12px 12px 8px 16px;
   font-size: 14px;
   font-weight: 500;
+}
+
+.header-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.theme-toggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.theme-toggle:hover {
+  color: var(--fg);
+}
+
+.theme-track {
+  position: relative;
+  width: 30px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--accent);
+}
+
+.theme-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--bg);
+  transform: translateX(14px);
+  transition: transform 0.15s ease;
+}
+
+:root[data-theme="light"] .theme-track {
+  background: var(--fg-muted);
+}
+
+:root[data-theme="light"] .theme-track::after {
+  transform: none;
 }
 
 .refresh-btn {

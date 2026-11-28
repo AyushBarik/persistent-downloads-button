@@ -219,3 +219,51 @@ file-input-only. Only capture + `stopImmediatePropagation` was ever blocking.
   silent. Worth fixing; not yet done.
 - **ChatGPT logged in.** All ChatGPT evidence here is from a logged-out
   session. The original report remains unreproduced.
+
+---
+
+# Round 3 — robustness pass (2026-11-28)
+
+Same harness shape as above (Playwright 1.62.1, scratch copy with localhost
+host permission). 29 checks; 13 failed before the fixes, 0 after.
+
+| Test | Verifies | Before |
+|---|---|---|
+| A, B, B2 | input upload (SHA-256), dropzone, plain page error | pass |
+| C1, C2 | extensionless PNG sniffed; filename with spaces, `#`, `%`, accents | pass |
+| C3–C5 | `.py` and unknown text extensions arrive as `text/plain`, unknown binary as `""` (what a native pick gives) instead of `application/octet-stream` | **fail** |
+| D, D2 | file edited on disk after it was cached delivers the current bytes, including a same-size edit | **fail** — old copy delivered |
+| E | three overlapping `warmCache()` runs keep `cachedBytes` equal to what is cached | **fail** — counted 3x |
+| F40/100/190, F201 | 40, 100 and 190 MB uploads arrive intact (190 MB ≈ 10 s); 201 MB refused | pass |
+| G | drag dropped beside the second of two file inputs lands in that one | **fail** — always the first |
+| G2–G4 | token consumed; `accept="image/*"` input skipped for a txt; input inside an iframe | pass |
+| H | list scroll position survives a re-render | pass |
+| I | progress percentage updates while a download runs | **fail** — stuck at 0% |
+| J | double-clicking Upload delivers once | **fail** — twice |
+| M | Upload on `chrome://` page says "Can't upload on this page" | **fail** — raw error |
+| O | failed drag shows a notice on the page | **fail** — silent |
+| O2, O3 | forged marker drop delivers nothing; real drag onto dropzone delivers | pass |
+| P | deleted file: "Could not read file from disk" | pass |
+| P2 | after that failure, the next drag still carries a `file://` DownloadURL | **fail** — one unreadable file flipped the popup to "no file access" |
+| P3, P4 | Refresh removes the deleted file's row, keeps the rest, touches no files | **fail** — Chrome never updated `exists` |
+
+Not covered this round: live Claude/ChatGPT/Gemini (the MIME fallback change
+above is unverified there), real OS drags, Windows paths.
+
+## Round 3, later the same day — delivery rework
+
+Read-ahead cache removed (D2 and E above no longer apply), base64 done by the
+browser's native functions where present, and the file streamed into the page
+in 3 MB messages with the old single-argument injection as fallback. Full
+suite: 50/50.
+
+| Test | Verifies |
+|---|---|
+| S0–S6 | 0 B, 1 B, one chunk −1/exact/+1, two chunks, 10 MB: SHA-256 intact via stream |
+| S7, S8 | 100 MB in ~0.5 s (was ~6.4 s), 190 MB in ~1.1 s (was ~10 s) |
+| S9 | page swallows every window message: handover fails, fallback delivers |
+| S10–S12 | channel cannot open, or drops mid-stream: fallback delivers (100 MB in ~2 s) |
+| S13, S14 | native base64 removed from worker and page: both paths still deliver |
+| S15 | two simultaneous deliveries each get their own file |
+| R1–R4 | `.xlsm` keeps its name; "BM…" text is not a bitmap; UTF-16 is not an mp3; page that blocks all drops is not reported as sent |
+| Q1, Q2 | cancelled `file://` download erased; cancelled web download hidden in popup only |

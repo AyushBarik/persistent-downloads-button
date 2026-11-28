@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Persistent Downloads Button",
-  "version": "1.1.0",
-  "description": "A permanently accessible recent-downloads popup. View, reveal, and drag your latest downloads out of the browser.",
+  "version": "1.4.0",
+  "minimum_chrome_version": "102",
+  "description": "A permanently accessible recent-downloads popup. View, open, and reveal your latest downloads, drag them out, or drop them into web pages.",
   "permissions": ["downloads", "downloads.open", "scripting", "activeTab", "storage"],
   "background": { "service_worker": "background.js" },
   "host_permissions": ["file:///*"],

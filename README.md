@@ -25,29 +25,9 @@ or drop them straight into websites.
 - **Refresh** — the ↻ button clears entries whose files were deleted from
   disk, so the list shows files that actually exist.
 
-## Data usage
+## Privacy and security
 
-This extension collects no data. Everything happens locally on your device:
-it reads your browser's download history to display the list, and reads a
-downloaded file's contents only when you drag or upload it into a page —
-solely to hand that file to the site you chose. Nothing is transmitted to the
-developer or any external service, no analytics or tracking of any kind are
-included, and no data is stored beyond your browser's own download history.
-Its permissions are used only for the features above: `downloads` (list/open/
-reveal files), file access (read the file being uploaded), and
-`scripting`/`activeTab` (deliver the file into the page you drop it on, only
-after you act).
-
-## Security Features
-
-- **Pages can't pick the file** — a web page only ever reports *that* a drop
-  happened; the file delivered is whichever row you actually dragged, which
-  the popup tells the background worker directly. So a page can't ask for
-  something out of your download history that you didn't drag onto it.
-- **Trusted-input only** — the in-page drop listener ignores any event that
-  isn't `isTrusted`, so page script can't fake a drop to trigger delivery.
-- **No injected HTML** — file names are rendered with `textContent`, never
-  `innerHTML`, so a maliciously named file can't inject script.
-- **Size cap** — files over 100 MB are rejected rather than loaded.
-- **Least-privilege permissions** — only `downloads`, `downloads.open`,
-  `scripting`, `activeTab`, and `file:///*`; no remote code, no `eval`.
+Everything happens locally on your device: no data is collected or sent
+anywhere, and there is no analytics or remote code. A web page can never pick
+which file it receives — only the row you drag or upload is delivered. See
+[PRIVACY.md](PRIVACY.md).
